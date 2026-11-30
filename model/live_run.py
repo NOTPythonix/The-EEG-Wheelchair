@@ -1,39 +1,47 @@
-from collect_data import run_for_seconds, label_to_class, filt_bufs, setup_board
-from train import load_model
-import torch
+#!/usr/bin/env python3
+"""Console receiver for the standard (non-3-class) EEG live pipeline."""
+from __future__ import annotations
+import json
+import sys
+from datetime import datetime
+from typing import Any
 
-class_to_label = {v: k for k, v in label_to_class.items()}
 
-def get_data():
-    run_for_seconds(4.0)
-    real_filt_bufs = filt_bufs["8-30"]
-    # Grab the latest 4 seconds of data
-    real_filt_bufs = real_filt_bufs[:, -500:]
-    # convert to tensor for model
-    data_tensor = torch.tensor(real_filt_bufs, dtype=torch.float32).unsqueeze(0)  # unsqueeze adds batch dimension
-    return data_tensor
+def display(record: Any) -> None:
+    stamp = datetime.now().astimezone().strftime("%H:%M:%S")
+    if not isinstance(record, dict):
+        print(f"[{stamp}] [LIVE] {record}", flush=True)
+        return
+    kind = record.get("type", "data")
+    if kind == "stdout":
+        print(f"[{stamp}] [LIVE] {record.get('message', '')}", flush=True)
+        return
+    if kind == "process_exit":
+        print(f"[{stamp}] [LIVE] classifier stopped (return_code={record.get('return_code')})", flush=True)
+        return
+    label = next((record[k] for k in ("prediction", "class", "label", "intent") if k in record), None)
+    confidence = next((record[k] for k in ("confidence", "probability", "score") if k in record), None)
+    if label is not None:
+        line = f"[{stamp}] [LIVE] prediction={label}"
+        if confidence is not None:
+            line += f" confidence={confidence}"
+        print(line, flush=True)
+    print("    data=" + json.dumps(record, ensure_ascii=False, default=str), flush=True)
 
-def get_result(data):
-    model.eval()
-    with torch.no_grad():
-        outputs = model(data)
-        probs = torch.softmax(outputs, dim=1)
-        return probs
 
-def convert_class_to_label(label):
-    return class_to_label[label]
+def main() -> int:
+    print("[LIVE] Standard console receiver ready; waiting for classifier output...", flush=True)
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            display(json.loads(line))
+        except json.JSONDecodeError:
+            print(f"[LIVE] {line}", flush=True)
+    print("[LIVE] Standard input stream closed.", flush=True)
+    return 0
+
 
 if __name__ == "__main__":
-    model = load_model()
-    setup_board()
-    while True:
-        print("Collecting data for 4 seconds")
-        data = get_data()
-        results = get_result(data)
-        probability_per_class = {}
-        for class_id, probability in enumerate(results[0]):
-            class_label = convert_class_to_label(class_id)
-            probability_per_class[class_label] = probability.item()
-        print("Live inference (probability per class):")
-        for class_label, probability in probability_per_class.items():
-            print(f"{class_label}: {probability:.4f}")
+    raise SystemExit(main())
