@@ -17,6 +17,44 @@ WHAT CHANGED
 - EEG.py does not write to the MCP4725 DACs directly.
 - DAC output is still DISABLED by default. --enable-eeg does not arm the DACs.
 
+MOVEMENT PATH (KEYBOARD -> DAC -> CHAIR)
+----------------------------------------
+WASD does not talk to the DACs directly. The path is:
+
+  browser W/A/S/D or terminal W/A/S/D
+    -> WebSocket ws://JETSON-IP:8011  ->  ALLEY_Wheelchair.py
+    -> voltage for that axis          ->  MCP4725 over I2C
+    -> joystick X / Y lines on the chair controller
+
+The script only writes I2C when a direction actually changes, so holding a key
+costs no extra bus traffic; the browser refreshes the command every 250 ms so
+the 0.85 s watchdog does not expire while a key is held.
+
+Ports (must match index.html):
+  HTTP dashboard   8010
+  WebSocket        8011
+
+Axis wiring:
+  MCP1 (0x60) = Y axis, throttle   forward 1.0 V / backward 3.0 V
+  MCP2 (0x61) = X axis, steering   left 1.0 V / right 3.0 V
+  neutral on both lines = 2.5 V (STOP, key released, watchdog, disconnect)
+
+Only the commanded axis leaves 2.5 V, so W/S never deflect the steering line
+and A/D never deflect the throttle line. If your harness is wired the other
+way around, swap MCP1_AXIS / MCP2_AXIS at the top of ALLEY_Wheelchair.py, and
+calibrate AXIS_VOLTAGES and AXIS_NEUTRAL against measured joystick voltages
+before connecting the chair controller.
+
+Those constants are checked when the bridge starts, so a swapped or misspelled
+axis, a missing direction, or a negative setpoint stops it with an error before
+any DAC can be armed. The axis map printed at startup and at the arming prompt
+is generated from that same table, so it always shows the values actually in
+use.
+
+No voltage is produced unless the bridge is started with --enable-dac and the
+confirmation phrase is typed at a terminal. With DAC output disarmed, WASD
+only updates the dashboard state readouts.
+
 INSTALL
 -------
 Copy ALLEY_Wheelchair.py and EEG.py into the same folder on the Jetson.

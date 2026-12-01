@@ -1,19 +1,25 @@
 """ALLEY Mobility Jetson command bridge with configurable MCP4725 profiles.
 
-User-configured MCP1/MCP2 movement map:
-  forward:  1.0 V / 1.7 V
-  backward: 3.0 V / 1.5 V
-  left:     2.1 V / 1.0 V
-  right:    2.1 V / 3.0 V
-  released/STOP: 2.5 V / 2.5 V
+Two-axis joystick emulation (keyboard/dashboard -> MCP4725 -> wheelchair):
+  MCP1 drives the Y axis (throttle):  forward 1.0 V, backward 3.0 V
+  MCP2 drives the X axis (steering):  left 1.0 V, right 3.0 V
+  Both lines rest at 2.5 V when nothing is held (STOP / key released).
+
+Only the axis being commanded leaves neutral, so W/S never deflect the
+steering line and A/D never deflect the throttle line. Each axis carries its
+own 1.0 V / 3.0 V deflection values, so either line can be recalibrated on its
+own. The axis assignment and voltages are calibration constants near the top
+of this file (MCP1_AXIS, MCP2_AXIS, AXIS_VOLTAGES, AXIS_NEUTRAL); they are
+checked for consistency at startup, and you should still verify them against
+the measured joystick harness before connecting the chair controller.
 
 Selectable output ceiling:
   3.3 V mode: any 5.0 V setpoint is capped at 3.3 V.
   5.0 V mode: setpoints are capped at 5.0 V.
 The actual MCP4725 VDD is a separate hardware value supplied with --dac-vdd;
-no requested output can exceed the configured physical DAC VDD. All requested
-values are at or below 3.0 V, so both 3.3 V and 5.0 V modes produce the same
-values for this map.
+no requested output can exceed the configured physical DAC VDD. The default
+map asks for at most 3.0 V, so both modes emit identical values until a
+calibrated setpoint is raised above the 3.3 V cap.
 
 IMPORTANT: DAC outputs are disabled unless --enable-dac is supplied and a
 human confirms startup. Before connecting to a wheelchair controller, verify
@@ -60,8 +66,8 @@ except ImportError:
 
 BASE_DIR = Path(__file__).resolve().parent
 HTTP_HOST = "0.0.0.0"
-HTTP_PORT = 8080
-WEBSOCKET_PORT = 8765
+HTTP_PORT = 8010  # Dashboard page origin; must match index.html's "PORT 8010" label.
+WEBSOCKET_PORT = 8011  # Must match index.html's default WebSocket port field.
 WATCHDOG_SECONDS = 0.85
 ALLOWED_DIRECTIONS = {"forward", "backward", "left", "right", "stop"}
 TERMINAL_KEYS = {
@@ -76,13 +82,53 @@ TERMINAL_KEYS = {
 # MCP4725 fast-write interface. These are defaults only; verify bus and
 # addresses with the boards connected and the wheelchair control harness isolated.
 I2C_SLAVE = 0x0703
-VOLTAGE_MAP: dict[str, tuple[float, float]] = {
-    "forward": (1.0, 1.7),
-    "backward": (3.0, 1.5),
-    "left": (2.1, 1.0),
-    "right": (2.1, 3.0),
-    "stop": (2.5, 2.5),  # Key released / neutral request.
+
+# --- Joystick emulation map -------------------------------------------------
+# One MCP4725 per joystick axis, calibrated independently. Every axis rests at
+# AXIS_NEUTRAL; a direction pulls only its own axis to its "negative" or
+# "positive" value, measured relative to neutral. Calibrate these constants
+# against the chair's joystick harness before wiring the controller.
+AXIS_NEUTRAL = 2.5
+AXIS_VOLTAGES: dict[str, dict[str, float]] = {
+    "x": {"negative": 1.0, "positive": 3.0},  # steering: left / right
+    "y": {"negative": 1.0, "positive": 3.0},  # throttle: forward / backward
 }
+DIRECTION_AXIS: dict[str, tuple[str, str]] = {
+    "forward": ("y", "negative"),
+    "backward": ("y", "positive"),
+    "left": ("x", "negative"),
+    "right": ("x", "positive"),
+}
+# Which MCP4725 drives which axis. Swap the two values if the harness is wired
+# the other way around; nothing else needs to change.
+MCP1_AXIS = "y"  # MCP1 (0x60): throttle line, forward/backward
+MCP2_AXIS = "x"  # MCP2 (0x61): steering line, left/right
+
+
+def validate_axis_map() -> None:
+    """Reject an inconsistent calibration table at startup, never mid-drive."""
+    if {MCP1_AXIS, MCP2_AXIS} != set(AXIS_VOLTAGES):
+        raise RuntimeError(
+            "MCP1_AXIS/MCP2_AXIS must name the two calibrated axes "
+            f"({', '.join(sorted(AXIS_VOLTAGES))}); "
+            f"got MCP1={MCP1_AXIS!r}, MCP2={MCP2_AXIS!r}"
+        )
+    missing = {"forward", "backward", "left", "right"} - set(DIRECTION_AXIS)
+    if missing:
+        raise RuntimeError(f"DIRECTION_AXIS has no entry for: {', '.join(sorted(missing))}")
+    for direction, (axis, polarity) in DIRECTION_AXIS.items():
+        volts = AXIS_VOLTAGES.get(axis, {}).get(polarity)
+        if volts is None:
+            raise RuntimeError(
+                f"DIRECTION_AXIS[{direction!r}] points at an uncalibrated "
+                f"axis/polarity: {axis}/{polarity}"
+            )
+        if volts < 0:
+            raise RuntimeError(f"AXIS_VOLTAGES[{axis!r}][{polarity!r}] is negative: {volts}")
+
+
+validate_axis_map()
+
 VOLTAGE_MODES = {"3.3", "5.0"}
 current_voltage_mode = "3.3"
 configured_dac_vdd = 5.0
@@ -202,13 +248,34 @@ def effective_voltage_cap() -> float:
 
 
 def get_voltage_pair(direction: str) -> tuple[float, float]:
-    raw_pair = VOLTAGE_MAP[direction]
+    """Return the (MCP1, MCP2) volts for one direction.
+
+    The commanded axis leaves neutral; the other axis stays at AXIS_NEUTRAL, so
+    the two joystick lines stay independent. Unknown directions and STOP rest
+    at neutral on both axes.
+    """
+    axis_volts: dict[str, float] = {axis: AXIS_NEUTRAL for axis in AXIS_VOLTAGES}
+    axis_and_polarity = DIRECTION_AXIS.get(direction)
+    if axis_and_polarity is not None:
+        axis, polarity = axis_and_polarity
+        axis_volts[axis] = AXIS_VOLTAGES[axis][polarity]
     cap = effective_voltage_cap()
-    return (min(raw_pair[0], cap), min(raw_pair[1], cap))
+    return (min(axis_volts[MCP1_AXIS], cap), min(axis_volts[MCP2_AXIS], cap))
 
 
 def public_voltage_map() -> dict[str, list[float]]:
-    return {name: list(get_voltage_pair(name)) for name in VOLTAGE_MAP}
+    return {name: list(get_voltage_pair(name)) for name in sorted(ALLOWED_DIRECTIONS)}
+
+
+def describe_voltage_map() -> str:
+    """Render the map for console output, so the printed values cannot go stale."""
+    order = ("forward", "backward", "left", "right", "stop")
+    parts = []
+    for direction in order:
+        volts1, volts2 = get_voltage_pair(direction)
+        label = "RELEASE/STOP" if direction == "stop" else direction.upper()
+        parts.append(f"{label} {volts1:.1f}/{volts2:.1f} V")
+    return " | ".join(parts)
 
 
 def apply_dac_direction(direction: str) -> None:
@@ -492,8 +559,12 @@ def arm_dac_if_requested(args: argparse.Namespace) -> None:
     if not sys.stdin.isatty():
         raise RuntimeError("Refusing to arm DAC output without an interactive terminal")
     print("\n*** PHYSICAL WHEELCHAIR DAC OUTPUT ARMING ***")
-    print("Configured release/STOP request is 2.5 V on BOTH axes; this is NOT verified neutral.")
-    print("New movement map: FWD 1.0/1.7 | BACK 3.0/1.5 | LEFT 2.1/1.0 | RIGHT 2.1/3.0 V")
+    print(f"Configured release/STOP request is {AXIS_NEUTRAL:.1f} V on BOTH axes; this is NOT verified neutral.")
+    print(
+        f"Axis map (MCP1={MCP1_AXIS.upper()}, MCP2={MCP2_AXIS.upper()}): "
+        f"{describe_voltage_map()}",
+        flush=True,
+    )
     print(f"Selected mode: {current_voltage_mode} V | effective output cap: {effective_voltage_cap():.2f} V")
     print("Verify the wheelchair joystick neutral voltage before connecting the controller harness.")
     print("Use a stable, load-rated stand, keep wheels clear, and have a physical power disconnect ready.")
@@ -594,7 +665,7 @@ async def run(args: argparse.Namespace) -> None:
     print(f"HTTP dashboard: {args.http_host}:{args.http_port} | WebSocket: 0.0.0.0:{args.ws_port}", flush=True)
     print(f"Network commands: TOKEN REQUIRED | SAME-LAN ONLY | MCP4725 output: {hardware_status().upper()}", flush=True)
     print(f"Voltage mode: {current_voltage_mode} V (effective cap {effective_voltage_cap():.2f} V)", flush=True)
-    print("Voltage map (MCP1/MCP2): FWD 1.0/1.7 V | BACK 3.0/1.5 V | LEFT 2.1/1.0 V | RIGHT 2.1/3.0 V | RELEASE/STOP 2.5/2.5 V", flush=True)
+    print(f"Axis map (MCP1={MCP1_AXIS.upper()}, MCP2={MCP2_AXIS.upper()}): {describe_voltage_map()}", flush=True)
     print("Use a trusted private Wi-Fi network. Do not port-forward either service.\n", flush=True)
 
     try:
