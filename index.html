@@ -106,6 +106,7 @@
               <div class="empty"></div>
             </div>
             <button class="stop" id="stopButton">■ &nbsp; STOP<span>SPACE or X · RELEASE ALL CONTROLS</span></button>
+            <div class="hint">WASD or arrows drive · E = +1.0 V · Q = −1.0 V movement setpoint</div>
           </div>
           <div class="readout">
             <div class="readout-card"><div class="kicker">Current command</div><div class="big" id="directionValue">STOP</div><div class="small" id="sourceValue">Waiting for a connection</div></div>
@@ -179,6 +180,14 @@
       function setConnectedUi(connected) {
         connectButton.disabled = connected;
         disconnectButton.disabled = !connected;
+      }
+      function renderVoltage(data) {
+        if (!data || !data.voltage_map) return;
+        const m = data.voltage_map;
+        const pair = (value) => Array.isArray(value) ? value.map((v) => Number(v).toFixed(1)).join(' / ') + ' V' : '—';
+        const setpoint = Number(data.movement_voltage);
+        const prefix = Number.isFinite(setpoint) ? `${setpoint.toFixed(1)} V setpoint · ` : '';
+        $('mapValue').textContent = `${prefix}F ${pair(m.forward)} · B ${pair(m.backward)} · L ${pair(m.left)} · R ${pair(m.right)} · STOP ${pair(m.stop)}`;
       }
       function send(payload) {
         if (!socket || socket.readyState !== WebSocket.OPEN || !authenticated) return false;
@@ -277,11 +286,7 @@
               $('dacValue').textContent = String(data.hardware_output || 'unknown').toUpperCase();
               $('modeValue').textContent = data.voltage_mode ? `${data.voltage_mode} V` : '—';
               $('watchdogValue').textContent = data.watchdog_seconds ? `${data.watchdog_seconds} sec` : '—';
-              if (data.voltage_map) {
-                const m = data.voltage_map;
-                const pair = (value) => Array.isArray(value) ? value.map((v) => Number(v).toFixed(1)).join(' / ') + ' V' : '—';
-                $('mapValue').textContent = `F ${pair(m.forward)} · B ${pair(m.backward)} · L ${pair(m.left)} · R ${pair(m.right)} · STOP ${pair(m.stop)}`;
-              }
+              renderVoltage(data);
               log(`Bridge ready. DAC output: ${data.hardware_output || 'unknown'}.`);
               break;
             case 'state':
@@ -290,6 +295,10 @@
               $('sourceValue').textContent = `Source: ${data.source || data.origin || 'controller'}`;
               if (data.hardware_output) $('dacValue').textContent = data.hardware_output.toUpperCase();
               log(`State: ${(data.direction || 'stop').toUpperCase()} from ${data.source || data.origin || 'controller'}.`);
+              break;
+            case 'voltage_state':
+              renderVoltage(data);
+              log(`Movement setpoint ${Number(data.movement_voltage).toFixed(1)} V (${data.source || 'controller'}).`);
               break;
             case 'ack':
               if (data.hardware_output) $('dacValue').textContent = data.hardware_output.toUpperCase();
@@ -353,6 +362,12 @@
         if (keyDirections[key]) {
           event.preventDefault();
           if (!event.repeat) holdMovement(keyDirections[key]);
+        } else if (key === 'e' || key === 'q') {
+          event.preventDefault();
+          if (!event.repeat && authenticated) {
+            send({type:'voltage', delta: key === 'e' ? 1 : -1});
+            log(`Movement setpoint ${key === 'e' ? '+1.0' : '-1.0'} V requested.`);
+          }
         } else if (key === ' ' || key === 'x') {
           event.preventDefault();
           releaseMovement(false);

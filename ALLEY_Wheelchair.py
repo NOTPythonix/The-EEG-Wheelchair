@@ -1,25 +1,32 @@
 """ALLEY Mobility Jetson command bridge with configurable MCP4725 profiles.
 
 Two-axis joystick emulation (keyboard/dashboard -> MCP4725 -> wheelchair):
-  MCP1 drives the Y axis (throttle):  forward 1.0 V, backward 3.0 V
-  MCP2 drives the X axis (steering):  left 1.0 V, right 3.0 V
+  MCP1 drives the Y axis (throttle):  forward / backward
+  MCP2 drives the X axis (steering):  left / right
   Both lines rest at 2.5 V when nothing is held (STOP / key released).
 
+One shared movement setpoint sets how far the commanded axis deflects from
+neutral. It starts at 1.0 V, so W/S/A/D each deflect their own axis by 1.0 V
+by default (forward 1.5 V, backward 3.5 V, left 1.5 V, right 3.5 V on a 5 V
+DAC). E raises the setpoint by 1.0 V and Q lowers it by 1.0 V, from 0.0 V up
+to 5.0 V, so the whole WASD group gets stronger or weaker together.
+
 Only the axis being commanded leaves neutral, so W/S never deflect the
-steering line and A/D never deflect the throttle line. Each axis carries its
-own 1.0 V / 3.0 V deflection values, so either line can be recalibrated on its
-own. The axis assignment and voltages are calibration constants near the top
-of this file (MCP1_AXIS, MCP2_AXIS, AXIS_VOLTAGES, AXIS_NEUTRAL); they are
-checked for consistency at startup, and you should still verify them against
-the measured joystick harness before connecting the chair controller.
+steering line and A/D never deflect the throttle line. The axis assignment,
+neutral, default setpoint and step size are calibration constants near the top
+of this file (MCP1_AXIS, MCP2_AXIS, AXIS_NEUTRAL, DEFAULT_MOVEMENT_VOLTAGE,
+VOLTAGE_STEP); they are checked for consistency at startup, and you should
+still verify them against the measured joystick harness before connecting the
+chair controller.
 
 Selectable output ceiling:
-  3.3 V mode: any 5.0 V setpoint is capped at 3.3 V.
+  3.3 V mode: any setpoint above 3.3 V is capped at 3.3 V.
   5.0 V mode: setpoints are capped at 5.0 V.
 The actual MCP4725 VDD is a separate hardware value supplied with --dac-vdd;
-no requested output can exceed the configured physical DAC VDD. The default
-map asks for at most 3.0 V, so both modes emit identical values until a
-calibrated setpoint is raised above the 3.3 V cap.
+no requested output can exceed the configured physical DAC VDD. With the
+default 1.0 V deflection the side above neutral asks for 3.5 V, so it reads
+3.3 V in the default profile until the ceiling is raised; the side below
+neutral (1.5 V) is unaffected.
 
 IMPORTANT: DAC outputs are disabled unless --enable-dac is supplied and a
 human confirms startup. Before connecting to a wheelchair controller, verify
@@ -39,6 +46,7 @@ import fcntl
 import hmac
 import ipaddress
 import json
+import math
 import os
 import select
 import signal
@@ -84,20 +92,27 @@ TERMINAL_KEYS = {
 I2C_SLAVE = 0x0703
 
 # --- Joystick emulation map -------------------------------------------------
-# One MCP4725 per joystick axis, calibrated independently. Every axis rests at
-# AXIS_NEUTRAL; a direction pulls only its own axis to its "negative" or
-# "positive" value, measured relative to neutral. Calibrate these constants
-# against the chair's joystick harness before wiring the controller.
+# One MCP4725 per joystick axis. Every axis rests at AXIS_NEUTRAL; a direction
+# deflects only its own axis by the shared movement setpoint, either below
+# neutral (-1) or above it (+1). Calibrate AXIS_NEUTRAL, the default setpoint
+# and the step against the chair's joystick harness before wiring the
+# controller.
 AXIS_NEUTRAL = 2.5
-AXIS_VOLTAGES: dict[str, dict[str, float]] = {
-    "x": {"negative": 1.0, "positive": 3.0},  # steering: left / right
-    "y": {"negative": 1.0, "positive": 3.0},  # throttle: forward / backward
+AXES = ("x", "y")
+DEFAULT_MOVEMENT_VOLTAGE = 1.0  # default deflection for every key, in volts
+VOLTAGE_STEP = 1.0  # volts added by E and removed by Q
+MOVEMENT_VOLTAGE_MIN = 0.0
+MOVEMENT_VOLTAGE_MAX = 5.0
+movement_voltage = DEFAULT_MOVEMENT_VOLTAGE
+DIRECTION_AXIS: dict[str, tuple[str, float]] = {
+    "forward": ("y", -1.0),
+    "backward": ("y", 1.0),
+    "left": ("x", -1.0),
+    "right": ("x", 1.0),
 }
-DIRECTION_AXIS: dict[str, tuple[str, str]] = {
-    "forward": ("y", "negative"),
-    "backward": ("y", "positive"),
-    "left": ("x", "negative"),
-    "right": ("x", "positive"),
+VOLTAGE_KEYS: dict[str, float] = {
+    "e": VOLTAGE_STEP,
+    "q": -VOLTAGE_STEP,
 }
 # Which MCP4725 drives which axis. Swap the two values if the harness is wired
 # the other way around; nothing else needs to change.
@@ -107,24 +122,27 @@ MCP2_AXIS = "x"  # MCP2 (0x61): steering line, left/right
 
 def validate_axis_map() -> None:
     """Reject an inconsistent calibration table at startup, never mid-drive."""
-    if {MCP1_AXIS, MCP2_AXIS} != set(AXIS_VOLTAGES):
+    if {MCP1_AXIS, MCP2_AXIS} != set(AXES):
         raise RuntimeError(
-            "MCP1_AXIS/MCP2_AXIS must name the two calibrated axes "
-            f"({', '.join(sorted(AXIS_VOLTAGES))}); "
+            "MCP1_AXIS/MCP2_AXIS must name the two axes "
+            f"({', '.join(sorted(AXES))}); "
             f"got MCP1={MCP1_AXIS!r}, MCP2={MCP2_AXIS!r}"
         )
     missing = {"forward", "backward", "left", "right"} - set(DIRECTION_AXIS)
     if missing:
         raise RuntimeError(f"DIRECTION_AXIS has no entry for: {', '.join(sorted(missing))}")
-    for direction, (axis, polarity) in DIRECTION_AXIS.items():
-        volts = AXIS_VOLTAGES.get(axis, {}).get(polarity)
-        if volts is None:
-            raise RuntimeError(
-                f"DIRECTION_AXIS[{direction!r}] points at an uncalibrated "
-                f"axis/polarity: {axis}/{polarity}"
-            )
-        if volts < 0:
-            raise RuntimeError(f"AXIS_VOLTAGES[{axis!r}][{polarity!r}] is negative: {volts}")
+    for direction, (axis, sign) in DIRECTION_AXIS.items():
+        if axis not in AXES:
+            raise RuntimeError(f"DIRECTION_AXIS[{direction!r}] names an unknown axis: {axis!r}")
+        if sign not in (-1.0, 1.0):
+            raise RuntimeError(f"DIRECTION_AXIS[{direction!r}] sign must be -1 or 1: {sign}")
+    if not MOVEMENT_VOLTAGE_MIN <= DEFAULT_MOVEMENT_VOLTAGE <= MOVEMENT_VOLTAGE_MAX:
+        raise RuntimeError(
+            f"DEFAULT_MOVEMENT_VOLTAGE must be {MOVEMENT_VOLTAGE_MIN}..{MOVEMENT_VOLTAGE_MAX} V; "
+            f"got {DEFAULT_MOVEMENT_VOLTAGE}"
+        )
+    if VOLTAGE_STEP <= 0:
+        raise RuntimeError(f"VOLTAGE_STEP must be positive; got {VOLTAGE_STEP}")
 
 
 validate_axis_map()
@@ -215,9 +233,13 @@ class MCP4725Pair:
     def _write_voltage(self, address: int, volts: float) -> None:
         if volts < 0 or volts > self.vdd:
             raise ValueError(f"Requested {volts:.3f} V is outside DAC VDD range 0..{self.vdd:.3f} V")
-        # MCP4725 12-bit fast mode: 0x40 | D11..D8, followed by D7..D0.
+        # MCP4725 fast-mode write: byte1 = C2 C1 PD1 PD0 D11..D8, byte2 = D7..D0.
+        # C2/C1 must be 0,0 for this command and PD1/PD0 are 0,0 for normal
+        # output, so byte1 is just the top data nibble. ORing in a command bit
+        # (e.g. 0x40) selects the 3-byte "write DAC register" command instead,
+        # and the device discards this 2-byte frame without updating VOUT.
         code = max(0, min(4095, round((volts / self.vdd) * 4095)))
-        first = 0x40 | ((code >> 8) & 0x0F)
+        first = (code >> 8) & 0x0F
         second = code & 0xFF
         fcntl.ioctl(self.fd, I2C_SLAVE, address)
         written = os.write(self.fd, bytes((first, second)))
@@ -250,17 +272,20 @@ def effective_voltage_cap() -> float:
 def get_voltage_pair(direction: str) -> tuple[float, float]:
     """Return the (MCP1, MCP2) volts for one direction.
 
-    The commanded axis leaves neutral; the other axis stays at AXIS_NEUTRAL, so
-    the two joystick lines stay independent. Unknown directions and STOP rest
-    at neutral on both axes.
+    The commanded axis is deflected from neutral by the shared movement
+    setpoint; the other axis stays at AXIS_NEUTRAL, so the two joystick lines
+    stay independent. Unknown directions and STOP rest at neutral on both axes.
     """
-    axis_volts: dict[str, float] = {axis: AXIS_NEUTRAL for axis in AXIS_VOLTAGES}
-    axis_and_polarity = DIRECTION_AXIS.get(direction)
-    if axis_and_polarity is not None:
-        axis, polarity = axis_and_polarity
-        axis_volts[axis] = AXIS_VOLTAGES[axis][polarity]
+    axis_volts: dict[str, float] = {axis: AXIS_NEUTRAL for axis in AXES}
+    axis_and_sign = DIRECTION_AXIS.get(direction)
+    if axis_and_sign is not None:
+        axis, sign = axis_and_sign
+        axis_volts[axis] = AXIS_NEUTRAL + (sign * movement_voltage)
     cap = effective_voltage_cap()
-    return (min(axis_volts[MCP1_AXIS], cap), min(axis_volts[MCP2_AXIS], cap))
+    return (
+        max(0.0, min(axis_volts[MCP1_AXIS], cap)),
+        max(0.0, min(axis_volts[MCP2_AXIS], cap)),
+    )
 
 
 def public_voltage_map() -> dict[str, list[float]]:
@@ -310,6 +335,35 @@ async def broadcast(message: str) -> None:
             stale.append(client)
     for client in stale:
         clients.discard(client)
+
+
+async def change_movement_voltage(delta: float, source: str) -> None:
+    """Step the shared movement setpoint by delta volts and re-apply it.
+
+    E asks for +1.0 V and Q for -1.0 V. The setpoint is stored as requested;
+    get_voltage_pair() still caps each axis at the selected output ceiling.
+    """
+    global movement_voltage
+    previous = movement_voltage
+    movement_voltage = min(
+        MOVEMENT_VOLTAGE_MAX,
+        max(MOVEMENT_VOLTAGE_MIN, round(movement_voltage + delta, 3)),
+    )
+    try:
+        apply_dac_direction(current_direction)
+    except Exception as exc:
+        movement_voltage = previous
+        print(f"[VOLT ERROR] {exc}; setpoint unchanged at {previous:.1f} V", flush=True)
+        return
+    print(
+        f"[VOLT] Movement setpoint {previous:.1f} -> {movement_voltage:.1f} V ({source}): "
+        f"{describe_voltage_map()}",
+        flush=True,
+    )
+    await broadcast(json_message(
+        "voltage_state", movement_voltage=movement_voltage,
+        voltage_map=public_voltage_map(), source=source,
+    ))
 
 
 def set_state(direction: str, source: str) -> bool:
@@ -375,6 +429,7 @@ async def websocket_handler(websocket: Any, path: str | None = None) -> None:
             terminal_keys=bool(sys.stdin.isatty()),
             message="Jetson bridge connected; DAC output " + hardware_status(),
             voltage_mode=current_voltage_mode,
+            movement_voltage=movement_voltage,
             voltage_cap=effective_voltage_cap(),
             dac_vdd=configured_dac_vdd,
             voltage_map=public_voltage_map(),
@@ -419,6 +474,24 @@ async def websocket_handler(websocket: Any, path: str | None = None) -> None:
                     hardware_output=hardware_status(),
                 ))
                 print(f"[MODE] Output ceiling changed to {current_voltage_mode} V (effective cap {effective_voltage_cap():.2f} V)", flush=True)
+                continue
+
+            if data.get("type") == "voltage":
+                try:
+                    delta = float(data.get("delta"))
+                except (TypeError, ValueError):
+                    await websocket.send(json_message("error", message="Voltage delta must be a number"))
+                    continue
+                if not math.isfinite(delta) or abs(delta) > VOLTAGE_STEP:
+                    await websocket.send(json_message(
+                        "error", message=f"Voltage delta must be within +/-{VOLTAGE_STEP:.1f} V",
+                    ))
+                    continue
+                await change_movement_voltage(delta, "browser")
+                await websocket.send(json_message(
+                    "voltage_ack", movement_voltage=movement_voltage,
+                    voltage_map=public_voltage_map(), hardware_output=hardware_status(),
+                ))
                 continue
 
             if data.get("type") != "command":
@@ -472,9 +545,13 @@ async def watchdog_loop() -> None:
             ))
 
 
-async def terminal_input_loop(queue: asyncio.Queue[str]) -> None:
+async def terminal_input_loop(queue: "asyncio.Queue[Any]") -> None:
     while not shutdown_event.is_set():
-        direction = await queue.get()
+        event = await queue.get()
+        if isinstance(event, float):
+            await change_movement_voltage(event, "terminal")
+            continue
+        direction = event
         try:
             changed = set_state(direction, "terminal")
         except Exception:
@@ -523,13 +600,15 @@ def terminal_keyboard_reader(loop: asyncio.AbstractEventLoop, queue: asyncio.Que
         new_settings = termios.tcgetattr(fd)
         new_settings[3] &= ~termios.ECHO
         termios.tcsetattr(fd, termios.TCSADRAIN, new_settings)
-        print("[TERM] Keyboard ready: W/A/S/D; SPACE or X = STOP; Ctrl+C exits.", flush=True)
+        print("[TERM] Keyboard ready: W/A/S/D; E = +1.0 V, Q = -1.0 V; SPACE or X = STOP; Ctrl+C exits.", flush=True)
         while not shutdown_event.is_set():
             ready, _, _ = select.select([fd], [], [], 0.10)
             if not ready:
                 continue
             char = os.read(fd, 1).decode("utf-8", errors="ignore").lower()
-            if char in TERMINAL_KEYS:
+            if char in VOLTAGE_KEYS:
+                loop.call_soon_threadsafe(queue.put_nowait, VOLTAGE_KEYS[char])
+            elif char in TERMINAL_KEYS:
                 loop.call_soon_threadsafe(queue.put_nowait, TERMINAL_KEYS[char])
     except (OSError, ValueError) as exc:
         print(f"[TERM] Keyboard reader stopped: {exc}", flush=True)
@@ -566,6 +645,7 @@ def arm_dac_if_requested(args: argparse.Namespace) -> None:
         flush=True,
     )
     print(f"Selected mode: {current_voltage_mode} V | effective output cap: {effective_voltage_cap():.2f} V")
+    print(f"Movement setpoint: {movement_voltage:.1f} V | E = +{VOLTAGE_STEP:.1f} V, Q = -{VOLTAGE_STEP:.1f} V")
     print("Verify the wheelchair joystick neutral voltage before connecting the controller harness.")
     print("Use a stable, load-rated stand, keep wheels clear, and have a physical power disconnect ready.")
     print("Never rely on this software watchdog as the only emergency stop.")
@@ -610,7 +690,7 @@ async def run(args: argparse.Namespace) -> None:
     http_thread.start()
 
     loop = asyncio.get_running_loop()
-    keyboard_queue: asyncio.Queue[str] = asyncio.Queue()
+    keyboard_queue: "asyncio.Queue[Any]" = asyncio.Queue()
     if not args.no_terminal_keys and sys.stdin.isatty():
         keyboard_thread = threading.Thread(
             target=terminal_keyboard_reader,
@@ -665,6 +745,7 @@ async def run(args: argparse.Namespace) -> None:
     print(f"HTTP dashboard: {args.http_host}:{args.http_port} | WebSocket: 0.0.0.0:{args.ws_port}", flush=True)
     print(f"Network commands: TOKEN REQUIRED | SAME-LAN ONLY | MCP4725 output: {hardware_status().upper()}", flush=True)
     print(f"Voltage mode: {current_voltage_mode} V (effective cap {effective_voltage_cap():.2f} V)", flush=True)
+    print(f"Movement setpoint: {movement_voltage:.1f} V deflection | E = +{VOLTAGE_STEP:.1f} V, Q = -{VOLTAGE_STEP:.1f} V", flush=True)
     print(f"Axis map (MCP1={MCP1_AXIS.upper()}, MCP2={MCP2_AXIS.upper()}): {describe_voltage_map()}", flush=True)
     print("Use a trusted private Wi-Fi network. Do not port-forward either service.\n", flush=True)
 

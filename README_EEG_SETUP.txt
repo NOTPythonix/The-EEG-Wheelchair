@@ -5,7 +5,6 @@ FILES
 -----
 ALLEY_Wheelchair.py                 Main wheelchair dashboard / bridge program
 EEG.py                              Future EEG headset code goes here
-ALLEY_Wheelchair_Jetson_Bridge.py   Same updated bridge under its previous filename
 
 WHAT CHANGED
 ------------
@@ -35,21 +34,27 @@ Ports (must match index.html):
   WebSocket        8011
 
 Axis wiring:
-  MCP1 (0x60) = Y axis, throttle   forward 1.0 V / backward 3.0 V
-  MCP2 (0x61) = X axis, steering   left 1.0 V / right 3.0 V
+  MCP1 (0x60) = Y axis, throttle   forward / backward
+  MCP2 (0x61) = X axis, steering   left / right
   neutral on both lines = 2.5 V (STOP, key released, watchdog, disconnect)
+
+Every key deflects its own axis by the same movement setpoint, which starts at
+1.0 V: forward 1.5 V, backward 3.5 V, left 1.5 V, right 3.5 V. E raises the
+setpoint by 1.0 V and Q lowers it by 1.0 V, so the whole WASD group gets
+stronger or weaker together. The side above neutral is clipped to the selected
+profile (3.3 V by default), so backward/right read 3.3 V until you run with
+--voltage-mode 5.0 on a 5 V DAC supply.
 
 Only the commanded axis leaves 2.5 V, so W/S never deflect the steering line
 and A/D never deflect the throttle line. If your harness is wired the other
 way around, swap MCP1_AXIS / MCP2_AXIS at the top of ALLEY_Wheelchair.py, and
-calibrate AXIS_VOLTAGES and AXIS_NEUTRAL against measured joystick voltages
-before connecting the chair controller.
+calibrate AXIS_NEUTRAL, DEFAULT_MOVEMENT_VOLTAGE and VOLTAGE_STEP against
+measured joystick voltages before connecting the chair controller.
 
 Those constants are checked when the bridge starts, so a swapped or misspelled
-axis, a missing direction, or a negative setpoint stops it with an error before
-any DAC can be armed. The axis map printed at startup and at the arming prompt
-is generated from that same table, so it always shows the values actually in
-use.
+axis, a missing direction, or an invalid step stops it with an error before any
+DAC can be armed. The axis map printed at startup and at the arming prompt is
+generated from that same table, so it always shows the values actually in use.
 
 No voltage is produced unless the bridge is started with --enable-dac and the
 confirmation phrase is typed at a terminal. With DAC output disarmed, WASD
