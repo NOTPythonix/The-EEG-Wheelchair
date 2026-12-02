@@ -79,6 +79,10 @@ HTTP_HOST = "0.0.0.0"
 HTTP_PORT = 8010  # Dashboard page origin; must match index.html's "PORT 8010" label.
 WEBSOCKET_PORT = 8011  # Must match index.html's default WebSocket port field.
 WATCHDOG_SECONDS = 0.85
+
+# Non-interactive way to give the arming acknowledgment (see --confirm-arm).
+ARM_CONFIRM_PHRASE = "VERIFIED-2P5V-NEUTRAL-AND-SECURED"
+ARM_CONFIRM_ENV = "ALLEY_CONFIRM_ARM"
 ALLOWED_DIRECTIONS = {"forward", "backward", "left", "right", "stop"}
 TERMINAL_KEYS = {
     "w": "forward",
@@ -683,8 +687,14 @@ def arm_dac_if_requested(args: argparse.Namespace) -> None:
     if not args.enable_dac:
         print("[DAC] Hardware output is DISABLED (default).", flush=True)
         return
-    if not sys.stdin.isatty():
-        raise RuntimeError("Refusing to arm DAC output without an interactive terminal")
+    acknowledged = bool(getattr(args, "confirm_arm", False)) or os.environ.get(
+        ARM_CONFIRM_ENV, ""
+    ).strip().lower() in ("1", "true", "yes")
+    if not acknowledged and not sys.stdin.isatty():
+        raise RuntimeError(
+            "Refusing to arm DAC output without an interactive terminal; pass --confirm-arm "
+            f"or set {ARM_CONFIRM_ENV}=1 to acknowledge the arming checks non-interactively"
+        )
     print("\n*** PHYSICAL WHEELCHAIR DAC OUTPUT ARMING ***")
     print(f"Configured release/STOP request is {AXIS_NEUTRAL:.1f} V on BOTH axes; this is NOT verified neutral.")
     print(
@@ -697,9 +707,15 @@ def arm_dac_if_requested(args: argparse.Namespace) -> None:
     print("Verify the wheelchair joystick neutral voltage before connecting the controller harness.")
     print("Use a stable, load-rated stand, keep wheels clear, and have a physical power disconnect ready.")
     print("Never rely on this software watchdog as the only emergency stop.")
-    confirmation = input("Type VERIFIED-2P5V-NEUTRAL-AND-SECURED to continue: ").strip()
-    if confirmation != "VERIFIED-2P5V-NEUTRAL-AND-SECURED":
-        raise RuntimeError("DAC arming cancelled")
+    if acknowledged:
+        print(
+            f"[DAC] Arming acknowledged non-interactively (--confirm-arm / {ARM_CONFIRM_ENV}).",
+            flush=True,
+        )
+    else:
+        confirmation = input(f"Type {ARM_CONFIRM_PHRASE} to continue: ").strip()
+        if confirmation != ARM_CONFIRM_PHRASE:
+            raise RuntimeError("DAC arming cancelled")
     dac_pair = MCP4725Pair(args.i2c_bus, args.mcp1_address, args.mcp2_address, args.dac_vdd)
     # Apply requested stop only after explicit arming confirmation.
     apply_dac_direction("stop")
@@ -845,6 +861,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--token-file", default="/etc/alley-wheelchair/bridge.token", help="Private shared-token file required by dashboards")
     parser.add_argument("--allowed-subnet", action="append", default=[], help="Allowed client LAN subnet in CIDR form; may be repeated")
     parser.add_argument("--enable-dac", action="store_true", help="Arm MCP4725 output after interactive confirmation")
+    parser.add_argument(
+        "--confirm-arm", action="store_true",
+        help=f"Skip the typed arming prompt (same acknowledgment; or set {ARM_CONFIRM_ENV}=1)",
+    )
     parser.add_argument("--i2c-bus", type=int, default=1, help="I2C bus number (default: 1; verify before use)")
     parser.add_argument("--mcp1-address", type=parse_address, default=0x60, help="MCP1 7-bit I2C address (default: 0x60)")
     parser.add_argument("--mcp2-address", type=parse_address, default=0x61, help="MCP2 7-bit I2C address (default: 0x61)")

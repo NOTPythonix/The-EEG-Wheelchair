@@ -61,6 +61,12 @@ No voltage is produced unless the bridge is started with --enable-dac and the
 confirmation phrase is typed at a terminal. With DAC output disarmed, WASD
 only updates the dashboard state readouts.
 
+For repeated bench runs, --enable-dac --confirm-arm (or ALLEY_CONFIRM_ARM=1)
+replaces the typed phrase with the same acknowledgment, so it also works from a
+non-interactive shell. The DACs still stay disarmed unless --enable-dac is given,
+and every arming run still prints the axis map, the output cap and the neutral
+voltage it is about to write before it touches I2C.
+
 INSTALL
 -------
 Copy ALLEY_Wheelchair.py and EEG.py into the same folder on the Jetson.
