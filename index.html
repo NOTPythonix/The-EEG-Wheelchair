@@ -106,7 +106,7 @@
               <div class="empty"></div>
             </div>
             <button class="stop" id="stopButton">■ &nbsp; STOP<span>SPACE or X · RELEASE ALL CONTROLS</span></button>
-            <div class="hint">WASD or arrows drive · E = +1.0 V · Q = −1.0 V movement setpoint</div>
+            <div class="hint" id="stepHint">WASD or arrows drive · E = +0.1 V · Q = −0.1 V · R = change increment</div>
           </div>
           <div class="readout">
             <div class="readout-card"><div class="kicker">Current command</div><div class="big" id="directionValue">STOP</div><div class="small" id="sourceValue">Waiting for a connection</div></div>
@@ -181,6 +181,7 @@
         connectButton.disabled = connected;
         disconnectButton.disabled = !connected;
       }
+      let currentStep = 0.1;
       function renderVoltage(data) {
         if (!data || !data.voltage_map) return;
         const m = data.voltage_map;
@@ -188,6 +189,12 @@
         const setpoint = Number(data.movement_voltage);
         const prefix = Number.isFinite(setpoint) ? `${setpoint.toFixed(1)} V setpoint · ` : '';
         $('mapValue').textContent = `${prefix}F ${pair(m.forward)} · B ${pair(m.backward)} · L ${pair(m.left)} · R ${pair(m.right)} · STOP ${pair(m.stop)}`;
+      }
+      function renderStep(data) {
+        const step = Number(data && data.voltage_step);
+        if (!Number.isFinite(step) || step <= 0) return;
+        currentStep = step;
+        $('stepHint').textContent = `WASD or arrows drive · E = +${step} V · Q = −${step} V · R = change increment`;
       }
       function send(payload) {
         if (!socket || socket.readyState !== WebSocket.OPEN || !authenticated) return false;
@@ -287,6 +294,7 @@
               $('modeValue').textContent = data.voltage_mode ? `${data.voltage_mode} V` : '—';
               $('watchdogValue').textContent = data.watchdog_seconds ? `${data.watchdog_seconds} sec` : '—';
               renderVoltage(data);
+              renderStep(data);
               log(`Bridge ready. DAC output: ${data.hardware_output || 'unknown'}.`);
               break;
             case 'state':
@@ -296,8 +304,13 @@
               if (data.hardware_output) $('dacValue').textContent = data.hardware_output.toUpperCase();
               log(`State: ${(data.direction || 'stop').toUpperCase()} from ${data.source || data.origin || 'controller'}.`);
               break;
+            case 'voltage_step_state':
+              renderStep(data);
+              log(`E/Q increment is now ${Number(data.voltage_step)} V.`);
+              break;
             case 'voltage_state':
               renderVoltage(data);
+              renderStep(data);
               log(`Movement setpoint ${Number(data.movement_voltage).toFixed(1)} V (${data.source || 'controller'}).`);
               break;
             case 'ack':
@@ -365,8 +378,14 @@
         } else if (key === 'e' || key === 'q') {
           event.preventDefault();
           if (!event.repeat && authenticated) {
-            send({type:'voltage', delta: key === 'e' ? 1 : -1});
-            log(`Movement setpoint ${key === 'e' ? '+1.0' : '-1.0'} V requested.`);
+            send({type:'voltage', direction: key === 'e' ? 'up' : 'down'});
+            log(`Movement setpoint ${key === 'e' ? 'up' : 'down'} by ${currentStep} V requested.`);
+          }
+        } else if (key === 'r') {
+          event.preventDefault();
+          if (!event.repeat && authenticated) {
+            send({type:'voltage_step'});
+            log('Cycling the E/Q increment.');
           }
         } else if (key === ' ' || key === 'x') {
           event.preventDefault();

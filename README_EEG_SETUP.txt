@@ -40,15 +40,16 @@ Axis wiring:
 
 Every key deflects its own axis by the same movement setpoint, which starts at
 1.0 V: forward 1.5 V, backward 3.5 V, left 1.5 V, right 3.5 V. E raises the
-setpoint by 1.0 V and Q lowers it by 1.0 V, so the whole WASD group gets
-stronger or weaker together. The side above neutral is clipped to the selected
+setpoint and Q lowers it by the current increment, which starts at 0.1 V; R
+cycles the increment between 0.1 V, 1.0 V and 0.01 V, so the whole WASD group
+gets stronger or weaker together. The side above neutral is clipped to the selected
 profile (3.3 V by default), so backward/right read 3.3 V until you run with
 --voltage-mode 5.0 on a 5 V DAC supply.
 
 Only the commanded axis leaves 2.5 V, so W/S never deflect the steering line
 and A/D never deflect the throttle line. If your harness is wired the other
 way around, swap MCP1_AXIS / MCP2_AXIS at the top of ALLEY_Wheelchair.py, and
-calibrate AXIS_NEUTRAL, DEFAULT_MOVEMENT_VOLTAGE and VOLTAGE_STEP against
+calibrate AXIS_NEUTRAL, DEFAULT_MOVEMENT_VOLTAGE and VOLTAGE_STEPS against
 measured joystick voltages before connecting the chair controller.
 
 Those constants are checked when the bridge starts, so a swapped or misspelled

@@ -8,14 +8,16 @@ Two-axis joystick emulation (keyboard/dashboard -> MCP4725 -> wheelchair):
 One shared movement setpoint sets how far the commanded axis deflects from
 neutral. It starts at 1.0 V, so W/S/A/D each deflect their own axis by 1.0 V
 by default (forward 1.5 V, backward 3.5 V, left 1.5 V, right 3.5 V on a 5 V
-DAC). E raises the setpoint by 1.0 V and Q lowers it by 1.0 V, from 0.0 V up
-to 5.0 V, so the whole WASD group gets stronger or weaker together.
+DAC). E raises the setpoint and Q lowers it by the current increment, which
+starts at 0.1 V, and R cycles that increment between 0.1 V, 1.0 V and 0.01 V.
+The setpoint runs from 0.0 V to 5.0 V, so the whole WASD group gets stronger
+or weaker together.
 
 Only the axis being commanded leaves neutral, so W/S never deflect the
 steering line and A/D never deflect the throttle line. The axis assignment,
 neutral, default setpoint and step size are calibration constants near the top
 of this file (MCP1_AXIS, MCP2_AXIS, AXIS_NEUTRAL, DEFAULT_MOVEMENT_VOLTAGE,
-VOLTAGE_STEP); they are checked for consistency at startup, and you should
+VOLTAGE_STEPS); they are checked for consistency at startup, and you should
 still verify them against the measured joystick harness before connecting the
 chair controller.
 
@@ -100,7 +102,8 @@ I2C_SLAVE = 0x0703
 AXIS_NEUTRAL = 2.5
 AXES = ("x", "y")
 DEFAULT_MOVEMENT_VOLTAGE = 1.0  # default deflection for every key, in volts
-VOLTAGE_STEP = 1.0  # volts added by E and removed by Q
+VOLTAGE_STEPS = (0.1, 1.0, 0.01)  # increments E/Q apply; R cycles through them
+voltage_step = VOLTAGE_STEPS[0]
 MOVEMENT_VOLTAGE_MIN = 0.0
 MOVEMENT_VOLTAGE_MAX = 5.0
 movement_voltage = DEFAULT_MOVEMENT_VOLTAGE
@@ -110,10 +113,10 @@ DIRECTION_AXIS: dict[str, tuple[str, float]] = {
     "left": ("x", -1.0),
     "right": ("x", 1.0),
 }
-VOLTAGE_KEYS: dict[str, float] = {
-    "e": VOLTAGE_STEP,
-    "q": -VOLTAGE_STEP,
-}
+VOLTAGE_UP_KEY = "e"
+VOLTAGE_DOWN_KEY = "q"
+VOLTAGE_STEP_KEY = "r"
+CYCLE_STEP = object()  # terminal queue marker: the R key was pressed
 # Which MCP4725 drives which axis. Swap the two values if the harness is wired
 # the other way around; nothing else needs to change.
 MCP1_AXIS = "y"  # MCP1 (0x60): throttle line, forward/backward
@@ -141,8 +144,10 @@ def validate_axis_map() -> None:
             f"DEFAULT_MOVEMENT_VOLTAGE must be {MOVEMENT_VOLTAGE_MIN}..{MOVEMENT_VOLTAGE_MAX} V; "
             f"got {DEFAULT_MOVEMENT_VOLTAGE}"
         )
-    if VOLTAGE_STEP <= 0:
-        raise RuntimeError(f"VOLTAGE_STEP must be positive; got {VOLTAGE_STEP}")
+    if not VOLTAGE_STEPS or any(step <= 0 for step in VOLTAGE_STEPS):
+        raise RuntimeError(
+            f"VOLTAGE_STEPS must be a non-empty tuple of positive steps; got {VOLTAGE_STEPS}"
+        )
 
 
 validate_axis_map()
@@ -299,7 +304,7 @@ def describe_voltage_map() -> str:
     for direction in order:
         volts1, volts2 = get_voltage_pair(direction)
         label = "RELEASE/STOP" if direction == "stop" else direction.upper()
-        parts.append(f"{label} {volts1:.1f}/{volts2:.1f} V")
+        parts.append(f"{label} {volts1:.2f}/{volts2:.2f} V")
     return " | ".join(parts)
 
 
@@ -340,8 +345,7 @@ async def broadcast(message: str) -> None:
 async def change_movement_voltage(delta: float, source: str) -> None:
     """Step the shared movement setpoint by delta volts and re-apply it.
 
-    E asks for +1.0 V and Q for -1.0 V. The setpoint is stored as requested;
-    get_voltage_pair() still caps each axis at the selected output ceiling.
+    E asks for one step up and Q one step down, using the increment R selects.
     """
     global movement_voltage
     previous = movement_voltage
@@ -356,13 +360,31 @@ async def change_movement_voltage(delta: float, source: str) -> None:
         print(f"[VOLT ERROR] {exc}; setpoint unchanged at {previous:.1f} V", flush=True)
         return
     print(
-        f"[VOLT] Movement setpoint {previous:.1f} -> {movement_voltage:.1f} V ({source}): "
+        f"[VOLT] Movement setpoint {previous:.2f} -> {movement_voltage:.2f} V ({source}): "
         f"{describe_voltage_map()}",
         flush=True,
     )
     await broadcast(json_message(
         "voltage_state", movement_voltage=movement_voltage,
-        voltage_map=public_voltage_map(), source=source,
+        voltage_step=voltage_step, voltage_map=public_voltage_map(), source=source,
+    ))
+
+
+def cycle_voltage_step() -> float:
+    """Advance R to the next entry in VOLTAGE_STEPS and return it."""
+    global voltage_step
+    index = VOLTAGE_STEPS.index(voltage_step)
+    voltage_step = VOLTAGE_STEPS[(index + 1) % len(VOLTAGE_STEPS)]
+    return voltage_step
+
+
+async def change_voltage_step(source: str) -> None:
+    """Cycle the E/Q increment and tell every dashboard about it."""
+    step = cycle_voltage_step()
+    print(f"[VOLT] Increment is now {step:g} V ({source})", flush=True)
+    await broadcast(json_message(
+        "voltage_step_state", voltage_step=step,
+        movement_voltage=movement_voltage, source=source,
     ))
 
 
@@ -430,6 +452,7 @@ async def websocket_handler(websocket: Any, path: str | None = None) -> None:
             message="Jetson bridge connected; DAC output " + hardware_status(),
             voltage_mode=current_voltage_mode,
             movement_voltage=movement_voltage,
+            voltage_step=voltage_step,
             voltage_cap=effective_voltage_cap(),
             dac_vdd=configured_dac_vdd,
             voltage_map=public_voltage_map(),
@@ -477,20 +500,34 @@ async def websocket_handler(websocket: Any, path: str | None = None) -> None:
                 continue
 
             if data.get("type") == "voltage":
-                try:
-                    delta = float(data.get("delta"))
-                except (TypeError, ValueError):
-                    await websocket.send(json_message("error", message="Voltage delta must be a number"))
-                    continue
-                if not math.isfinite(delta) or abs(delta) > VOLTAGE_STEP:
+                requested = data.get("direction")
+                if requested == "up":
+                    delta = voltage_step
+                elif requested == "down":
+                    delta = -voltage_step
+                else:
+                    try:
+                        delta = float(data.get("delta"))
+                    except (TypeError, ValueError):
+                        await websocket.send(json_message("error", message="Voltage delta must be a number"))
+                        continue
+                if not math.isfinite(delta) or abs(delta) > voltage_step + 1e-9:
                     await websocket.send(json_message(
-                        "error", message=f"Voltage delta must be within +/-{VOLTAGE_STEP:.1f} V",
+                        "error", message=f"Voltage delta must be within +/-{voltage_step:g} V",
                     ))
                     continue
                 await change_movement_voltage(delta, "browser")
                 await websocket.send(json_message(
-                    "voltage_ack", movement_voltage=movement_voltage,
+                    "voltage_ack", movement_voltage=movement_voltage, voltage_step=voltage_step,
                     voltage_map=public_voltage_map(), hardware_output=hardware_status(),
+                ))
+                continue
+
+            if data.get("type") == "voltage_step":
+                await change_voltage_step("browser")
+                await websocket.send(json_message(
+                    "voltage_step_ack", voltage_step=voltage_step,
+                    movement_voltage=movement_voltage, hardware_output=hardware_status(),
                 ))
                 continue
 
@@ -548,6 +585,9 @@ async def watchdog_loop() -> None:
 async def terminal_input_loop(queue: "asyncio.Queue[Any]") -> None:
     while not shutdown_event.is_set():
         event = await queue.get()
+        if event is CYCLE_STEP:
+            await change_voltage_step("terminal")
+            continue
         if isinstance(event, float):
             await change_movement_voltage(event, "terminal")
             continue
@@ -600,14 +640,22 @@ def terminal_keyboard_reader(loop: asyncio.AbstractEventLoop, queue: asyncio.Que
         new_settings = termios.tcgetattr(fd)
         new_settings[3] &= ~termios.ECHO
         termios.tcsetattr(fd, termios.TCSADRAIN, new_settings)
-        print("[TERM] Keyboard ready: W/A/S/D; E = +1.0 V, Q = -1.0 V; SPACE or X = STOP; Ctrl+C exits.", flush=True)
+        print(
+            f"[TERM] Keyboard ready: W/A/S/D; E = +{voltage_step:g} V, Q = -{voltage_step:g} V; "
+            f"SPACE or X = STOP; R = increment ({voltage_step:g} V); Ctrl+C exits.",
+            flush=True,
+        )
         while not shutdown_event.is_set():
             ready, _, _ = select.select([fd], [], [], 0.10)
             if not ready:
                 continue
             char = os.read(fd, 1).decode("utf-8", errors="ignore").lower()
-            if char in VOLTAGE_KEYS:
-                loop.call_soon_threadsafe(queue.put_nowait, VOLTAGE_KEYS[char])
+            if char == VOLTAGE_UP_KEY:
+                loop.call_soon_threadsafe(queue.put_nowait, voltage_step)
+            elif char == VOLTAGE_DOWN_KEY:
+                loop.call_soon_threadsafe(queue.put_nowait, -voltage_step)
+            elif char == VOLTAGE_STEP_KEY:
+                loop.call_soon_threadsafe(queue.put_nowait, CYCLE_STEP)
             elif char in TERMINAL_KEYS:
                 loop.call_soon_threadsafe(queue.put_nowait, TERMINAL_KEYS[char])
     except (OSError, ValueError) as exc:
@@ -645,7 +693,7 @@ def arm_dac_if_requested(args: argparse.Namespace) -> None:
         flush=True,
     )
     print(f"Selected mode: {current_voltage_mode} V | effective output cap: {effective_voltage_cap():.2f} V")
-    print(f"Movement setpoint: {movement_voltage:.1f} V | E = +{VOLTAGE_STEP:.1f} V, Q = -{VOLTAGE_STEP:.1f} V")
+    print(f"Movement setpoint: {movement_voltage:.2f} V | E = +{voltage_step:g} V, Q = -{voltage_step:g} V, R = next increment")
     print("Verify the wheelchair joystick neutral voltage before connecting the controller harness.")
     print("Use a stable, load-rated stand, keep wheels clear, and have a physical power disconnect ready.")
     print("Never rely on this software watchdog as the only emergency stop.")
@@ -745,7 +793,7 @@ async def run(args: argparse.Namespace) -> None:
     print(f"HTTP dashboard: {args.http_host}:{args.http_port} | WebSocket: 0.0.0.0:{args.ws_port}", flush=True)
     print(f"Network commands: TOKEN REQUIRED | SAME-LAN ONLY | MCP4725 output: {hardware_status().upper()}", flush=True)
     print(f"Voltage mode: {current_voltage_mode} V (effective cap {effective_voltage_cap():.2f} V)", flush=True)
-    print(f"Movement setpoint: {movement_voltage:.1f} V deflection | E = +{VOLTAGE_STEP:.1f} V, Q = -{VOLTAGE_STEP:.1f} V", flush=True)
+    print(f"Movement setpoint: {movement_voltage:.2f} V deflection | E = +{voltage_step:g} V, Q = -{voltage_step:g} V | R cycles 0.1/1.0/0.01 V", flush=True)
     print(f"Axis map (MCP1={MCP1_AXIS.upper()}, MCP2={MCP2_AXIS.upper()}): {describe_voltage_map()}", flush=True)
     print("Use a trusted private Wi-Fi network. Do not port-forward either service.\n", flush=True)
 
