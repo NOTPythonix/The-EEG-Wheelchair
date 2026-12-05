@@ -3,6 +3,7 @@ import numpy as np
 import pickle
 import time
 from sklearn.metrics import balanced_accuracy_score
+from sklearn.model_selection import train_test_split
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -40,14 +41,13 @@ data = eeg_data.data
 # ----- Code from OpenChamber (Hy4 Flash) -----
 num_samples = len(eeg_data.labels)
 
-rng = np.random.default_rng(RANDOM_SEED)
-idx = rng.permutation(num_samples)
-
-n_train = int(num_samples * 0.7)
-n_val = int(num_samples * 0.2)
-train_indices = idx[:n_train]
-val_indices = idx[n_train:n_train + n_val]
-test_indices = idx[n_train + n_val:]
+idx_train, idx_tmp = train_test_split(
+    np.arange(num_samples), test_size=0.30,
+    random_state=RANDOM_SEED, stratify=labels)
+idx_val, idx_test = train_test_split(
+    idx_tmp, test_size=1/3,
+    random_state=RANDOM_SEED, stratify=labels[idx_tmp])
+train_indices, val_indices, test_indices = idx_train, idx_val, idx_test
 
 train_data, train_labels = data[train_indices], labels[train_indices]
 val_data, val_labels = data[val_indices], labels[val_indices]
