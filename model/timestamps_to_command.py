@@ -70,3 +70,41 @@ def timestamps_to_command(timestamps, commands_map, command_length, command_gap)
             dot_form += "   ."
     # == Step 7: Identify the command (using commands_map) ==
     return commands_map[dot_form]
+
+# ----- Code from OpenChamber (Hy4.1 flash) -----
+if __name__ == "__main__":
+    import time
+
+    commands_map = {
+        ". . . . .":   Command.toggle,
+        ". . . .   .": Command.forward,
+        ". . .   . .": Command.left,
+        ". .   . . .": Command.right,
+        ".   . . . .": Command.backward,
+    }
+    command_length = 5
+    command_gap = 1500  # ms; above the long gap (~730-985 ms), below the pause between commands
+
+    print("Keyboard test: SPACE = dot, q = quit")
+    print("short gap ~200 ms, long gap ~730-985 ms, command_gap = %d ms" % command_gap)
+    try:
+        import msvcrt
+        read_key = msvcrt.getwch
+    except ImportError:
+        import sys
+        read_key = lambda: sys.stdin.read(1)
+
+    start = time.perf_counter()
+    timestamps = []
+    while True:
+        key = read_key()
+        if key in ("q", "Q", "\x03"):
+            break
+        if key != " ":
+            continue
+        t_ms = (time.perf_counter() - start) * 1000.0
+        timestamps.append(t_ms)
+        gap = t_ms - timestamps[-2] if len(timestamps) > 1 else 0.0
+        cmd = timestamps_to_command(timestamps, commands_map, command_length, command_gap)
+        print("  %2d  t=%8.1f ms  gap=%6.1f ms  -> %s" % (len(timestamps), t_ms, gap, cmd))
+# ----- -----
