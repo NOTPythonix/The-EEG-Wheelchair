@@ -9,6 +9,7 @@ class Command(Enum):
     left = "left"
     right = "right"
     toggle = "toggle"
+    test = "test"
 
 # ----- Code from OpenChamber (Hy4.1 flash) -----
 def _gap_types(gaps, separation=2.5):
@@ -79,6 +80,7 @@ if __name__ == "__main__":
         ". . .   . .": Command.left,
         ". .   . . .": Command.right,
         ".   . . . .": Command.backward,
+        ". . .   .   .": Command.test
     }
     command_length = 5
     command_gap = 1500  # ms; above the long gap (~730-985 ms), below the pause between commands
