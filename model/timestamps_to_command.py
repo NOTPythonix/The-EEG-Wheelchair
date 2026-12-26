@@ -10,6 +10,19 @@ class Command(Enum):
     right = "right"
     toggle = "toggle"
 
+# ----- Code from OpenChamber (Hy4.1 flash) -----
+def _gap_types(gaps, separation=2.5):
+    """Label gaps short/long if two log-gap clusters are separated by >= separation."""
+    n = len(gaps)
+    X = np.log(np.asarray(gaps, dtype=float).reshape(-1, 1))
+    model = KMeans(n_clusters=2, n_init=10, random_state=0).fit(X)
+    lo, hi = np.sort(model.cluster_centers_.ravel())
+    if np.exp(hi - lo) < separation:
+        return ["short"] * n
+    short_cluster = int(np.argmin(model.cluster_centers_.ravel()))
+    return ["short" if label == short_cluster else "long" for label in model.labels_]
+# ----- -----
+
 # timestamps is a list, where each event is milliseconds since start of window
 def timestamps_to_command(timestamps, commands_map, command_length, command_gap):
     # note: Hy4.1 flash discovered the function breaks if command_length is set to 3
@@ -41,25 +54,7 @@ def timestamps_to_command(timestamps, commands_map, command_length, command_gap)
     # == Step 4: See gap between each dot ==
     gaps = [latest_command[i + 1] - latest_command[i] for i in range(len(latest_command) - 1)]
     # == Step 5: Identify the short vs long gap (if there) ==
-    gap_types = []
-    low_gap = min(gaps)
-    high_gap = max(gaps)
-    result = kstest(gaps, "uniform", args=(low_gap, high_gap - low_gap))
-    if result.pvalue < 0.15:
-        # gaps not uniform, kmeans to identify short vs long gap
-        # ----- Code from GitHub Copilot (GPT 6 Luna) -----
-        # Log scale makes the clustering respond to relative (percentage) gaps.
-        X = np.log(np.asarray(gaps, dtype=float).reshape(-1, 1))
-        model = KMeans(n_clusters=2, n_init=10, random_state=0)
-        labels = model.fit_predict(X)
-
-        short_cluster = int(np.argmin(model.cluster_centers_.ravel()))
-        gap_types = [
-            "short" if label == short_cluster else "long"
-            for label in labels
-        ]
-    else:
-        gap_types = ["short"] * len(gaps)
+    gap_types = _gap_types(gaps)
     # ----- -----
     # == Step 6: Convert to dot form ==
     dot_form = "."
