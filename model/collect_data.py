@@ -11,13 +11,9 @@ from scipy.signal import butter, sosfilt, sosfilt_zi
 board_id        = 66
 serial_port     = input("What port: ")
 PROMPT_COUNTS   = False
-TRIAL_LENGTH_SECS = 4.0
-TRIALS_PER_CLASS_DEFAULT = {'left': 30, 'right': 30, 'tongue': 30, 'feet': 30}       # higher number of trials increases precision and accuracy of the model (usable detector requires minimum of 5 ea)
 
 # process per live filter step
 STEP_SAMPLES = 1
-
-window_sec = TRIAL_LENGTH_SECS
 
 # Output
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -25,10 +21,6 @@ output_dir = os.path.join(PROJECT_ROOT, "data")
 
 # Channel Order (board order must match)
 chan_names  = ["CP3", "Fp2", "Fp1", "Cz", "FC6", "FC5", "C3", "C4"]
-
-# ====== LABELS ======
-labels = ['left', 'right', 'tongue', 'feet']
-label_to_class = {'left': 0, 'right': 1, 'rest': 2, 'tongue': 3, 'feet': 4}
 
 # ====== Helpers ======
 # board sampling frequency is not exact
@@ -65,15 +57,7 @@ def append_chunk(buf, chunk):
     return out
 
 # ====== Live Filter Bank ======
-BANDS = {
-    "0.05-5":  (0.05, 5.0),
-    "8-30":    (8.0, 30.0),
-    "8-12":    (8.0, 12.0),
-    "12-16":   (12.0, 16.0),
-    "16-20":   (16.0, 20.0),
-    "20-26":   (20.0, 26.0),
-    "26-30":   (26.0, 30.0),
-}
+BAND = (20, 50)
 FILTER_ORDER = 4
 
 def design_band_sos(low, high, fs, order=4):
@@ -95,7 +79,7 @@ band_sos          = {}
 band_zi           = {}
 
 raw_buf           = None                                # (n_ch, T)
-filt_bufs         = {name: None for name in BANDS.keys()}   # each (n_ch, T)
+filt_bufs         = None   # each (n_ch, T)
 total_samples     = 0                                   # processed samples (time axis length)
 
 # ====== Live processing ======
@@ -114,14 +98,13 @@ def process_live_chunk(eeg_chunk: np.ndarray):
         m = step.shape[1]
 
         # filter each band, channel-wise with persistent zi
-        for bname in BANDS.keys():
-            sos = band_sos[bname]
-            # accumulate band output for this step
-            out_step = np.zeros_like(step)
-            for ci in range(n_ch):
-                y, band_zi[bname][ci] = sosfilt(sos, step[ci], zi=band_zi[bname][ci])
-                out_step[ci] = y
-            filt_bufs[bname] = append_chunk(filt_bufs[bname], out_step)
+        sos = band_sos
+        # accumulate band output for this step
+        out_step = np.zeros_like(step)
+        for ci in range(n_ch):
+            y, band_zi[ci] = sosfilt(sos, step[ci], zi=band_zi[ci])
+            out_step[ci] = y
+        filt_bufs = append_chunk(filt_bufs, out_step)
 
         total_samples += m
         start = end
@@ -165,17 +148,16 @@ def capture_trial_at_current_index(label: str, end_idx: int):
     s0 = max(0, buf_len - samples_per_trial)
     trial = {
         "label": label,
-        "class_type": label_to_class[label],
         "raw_eeg": raw_buf[:, s0:s1].copy()
     }
-    per_band = {name: filt_bufs[name][:, s0:s1].copy() for name in BANDS.keys()}
+    per_band = BAND
     return trial, per_band
 
 # ====== Board lifecycle ======
 
 def setup_board():
     global board, eeg_channels, sr_decl, ts_ch, n_ch
-    global samples_per_trial, MAX_KEEP, band_sos, band_zi
+    global samples_per_trial, MAX_KEEP, band_sos, band_zi, filt_bufs
     global raw_buf, total_samples
 
     BoardShim.enable_dev_board_logger()
@@ -208,17 +190,15 @@ def setup_board():
     eeg_channels = board.get_eeg_channels(board_id)
     n_ch         = len(eeg_channels)
 
-    samples_per_trial = int(round(window_sec * sr_decl))
     MAX_KEEP          = int(round(sr_decl * 5.0))
 
     # Per-band: sos and per-channel zi states
-    band_sos = {name: design_band_sos(lo, hi, sr_decl, FILTER_ORDER) for name,(lo,hi) in BANDS.items()}
-    band_zi  = {name: [sosfilt_zi(band_sos[name]) for _ in range(n_ch)] for name in BANDS.keys()}
+    band_sos = design_band_sos(BAND[0], BAND[1], sr_decl, FILTER_ORDER)
+    band_zi  = [sosfilt_zi(band_sos) for _ in range(n_ch)]
 
     # reset buffers in place (never rebind filt_bufs)
     raw_buf = None
-    for name in BANDS.keys():
-        filt_bufs[name] = None
+    filt_bufs = None
     total_samples = 0
 
 
@@ -233,130 +213,137 @@ def close_board():
     finally:
         board = None
 
-# ====== Active trial quotas ======
+# ====== COLLECT SESSION (continuous EEG, keypress labels) ======
 
-def build_quotas():
-    trials_per_class_map = dict(TRIALS_PER_CLASS_DEFAULT)
-    if PROMPT_COUNTS:
-        print("\n=== Per-class trial counts ===")
-        for lbl in labels:
-            trials_per_class_map[lbl] = _ask_int(f"Number of {lbl.upper()} trials", trials_per_class_map[lbl])
-        print("==============================\n")
-    for k, v in trials_per_class_map.items():
-        if v <= 0:
-            raise ValueError(f"Trial count for '{k}' must be > 0 (got {v}).")
-    return trials_per_class_map
+# ----- Code from Freebuff (DeepSeek V4.1 Flash 1214) -----
+COMMANDS = {
+    ". . . . .":     "toggle",
+    ". . . .   .":   "forward",
+    ". . .   . .":   "left",
+    ". .   . . .":   "right",
+    ".   . . . .":   "backward",
+}
+COMMAND_LENGTH   = 5
+BREAK_EVERY      = 7
+BREAK_SECONDS    = 10.0
+PAUSE_AFTER_CMD  = 2.0
 
-# ====== Acquisition logic ======
 
-def collect_trials(trials_per_class_map):
-    remaining = {lbl: trials_per_class_map[lbl] for lbl in labels}
-    done      = {lbl: 0 for lbl in labels}
-    trials_meta = []     # list of dicts with label/class/raw
-    trials_band = []     # list of dicts with per-band arrays
+def _poll_key():
+    """Return one key press from the console, or None if no key is waiting."""
+    try:
+        import msvcrt
+    except ImportError:
+        return None
+    if msvcrt.kbhit():
+        ch = msvcrt.getwch()
+        if ch in ("\x00", "\xe0"):  # special key prefix
+            msvcrt.getwch()
+            return None
+        return ch
+    return None
 
-    # Warm-up a little so we have enough history before first trial
-    pump_until(at_least_samples_more=int(2.0 * sr_decl), max_wait_s=3.0)
 
-    print(f"\nPlanned active trials by class: {trials_per_class_map}")
-    print(f"Total active trials: {sum(remaining.values())}")
-    print("Randomized schedule with ~3-second cadence per trial.")
-    time.sleep(2)
+def _drain_keys():
+    """Throw away keys pressed while we were not listening (pause, break)."""
+    while _poll_key() is not None:
+        pass
 
-    while sum(remaining.values()) > 0:
-        # REST first: capture one baseline window before the cue countdown, so
-        # it cannot contain residue from the upcoming clench.  The 1 s notice
-        # lets the subject settle and keeps the timing predictable.
-        print(f"\n😴 Rest — capturing {window_sec:g} s baseline in 1…")
+
+def _wait_space(t0):
+    """Wait for one Space tap. Return its time in seconds since t0."""
+    while True:
+        run_for_seconds(0.002)
+        if _poll_key() == " ":
+            return time.perf_counter() - t0
+
+
+def collect_session():
+    global MAX_KEEP
+    minutes = _ask_int("Run minutes", 5)
+    if minutes < 1:
+        minutes = 1
+    run_seconds = minutes * 60.0
+    MAX_KEEP = int(round(sr_decl * (run_seconds + 30.0)))
+
+    # Drop old samples so the session starts at t0
+    board.get_board_data()
+    t0 = time.perf_counter()
+
+    print("Get ready…")
+    for n in (3, 2, 1):
+        print(f"{n}…")
         run_for_seconds(1.0)
-        run_for_seconds(window_sec)
-        rest_trial, rest_band = capture_trial_at_current_index("rest", end_idx=None)
-        trials_meta.append(rest_trial)
-        trials_band.append(rest_band)
-        print("   ✔ Rest window saved")
+    _drain_keys()
 
-        choices = [lbl for lbl in labels if remaining[lbl] > 0]
-        lbl = random.choice(choices)
+    clench_time_s = []
+    clench_command = []
+    clench_number = []
+    cmd_count = 0
 
-        # Countdown while we keep pumping live data
-        print(f"\n➡️  Get ready: {lbl.upper()} — in 4…"); run_for_seconds(1.0)
-        print("3…"); run_for_seconds(1.0)
-        print("2…"); run_for_seconds(1.0)
+    while True:
+        if time.perf_counter() - t0 >= run_seconds:
+            break
 
-        # Mark the task moment by current processed index (end_idx)
-        print(f"1 → {lbl.upper()} (taking last {window_sec} s from live filtered stream)…"); run_for_seconds(window_sec)
-        # Make sure we have at least samples_per_trial in the buffers
-        pump_until(at_least_samples_more=max(0, samples_per_trial - total_samples), max_wait_s=2.0)
-        end_idx = total_samples  # sample index at the instant of prompt
-        # If too early (very first moments), wait a touch more
-        if end_idx < samples_per_trial:
-            pump_until(at_least_samples_more=(samples_per_trial - end_idx), max_wait_s=2.0)
-            end_idx = total_samples
+        pattern, name = random.choice(list(COMMANDS.items()))
+        print(f"\n➡️  {name.upper()}   {pattern}")
 
-        trial, per_band = capture_trial_at_current_index(lbl, end_idx)
-        trials_meta.append(trial)
-        trials_band.append(per_band)
+        taps = 0
+        while taps < COMMAND_LENGTH:
+            t_tap = _wait_space(t0)
+            taps += 1
+            clench_time_s.append(t_tap)
+            clench_command.append(name)
+            clench_number.append(taps)
+            print(f"   {taps}/{COMMAND_LENGTH} clench  t={t_tap:.2f} s")
 
-        remaining[lbl] -= 1
-        done[lbl]      += 1
-        tgt = trials_per_class_map
-        prog = "Progress — " + " | ".join(f"{lbl.capitalize()} {done[lbl]}/{tgt[lbl]}" for lbl in labels) # Line of code from ChatGPT
-        print("✔️  Saved:", lbl.upper())
-        print(prog)
+        cmd_count += 1
+        if time.perf_counter() - t0 >= run_seconds:
+            break
 
-    return trials_meta, trials_band
+        if cmd_count % BREAK_EVERY == 0:
+            print("☕ Break")
+            for s in range(int(BREAK_SECONDS), 0, -1):
+                print(f"   {s}…")
+                run_for_seconds(1.0)
+        else:
+            print(f"⏸  Pause {PAUSE_AFTER_CMD:g} s…")
+            run_for_seconds(PAUSE_AFTER_CMD)
+        _drain_keys()
 
-# ====== PACK & SAVE (format unchanged) ======
+    # Pull any samples still waiting in the board buffer
+    run_for_seconds(0.25)
 
-def save_data(trials_meta, trials_band):
-    os.makedirs(output_dir, exist_ok=True)
-
-    filtered_data = {
-        "labels": [], "class_types": [],
-        **{k: [] for k in BANDS.keys()}
+    return {
+        "clench_time_s":  np.array(clench_time_s, dtype=np.float64),
+        "clench_command": np.array(clench_command),
+        "clench_number":  np.array(clench_number, dtype=np.int32),
+        "commands_done":  cmd_count,
     }
-    raw_data = {"labels": [], "class_types": [], "raw_data": []}
 
-    for t_meta, t_band in zip(trials_meta, trials_band):
-        label = t_meta["label"]; class_type = label_to_class[label]
-        raw   = fix_len(t_meta["raw_eeg"], samples_per_trial)
 
-        filtered_data["labels"].append(label)
-        filtered_data["class_types"].append(class_type)
-        for k in BANDS.keys():
-            filtered_data[k].append(fix_len(t_band[k], samples_per_trial))
+def save_session(session):
+    session_dir = os.path.join(output_dir, "clench_sessions")
+    os.makedirs(session_dir, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    path = os.path.join(session_dir, f"clench_{stamp}.npz")
 
-        raw_data["labels"].append(label)
-        raw_data["class_types"].append(class_type)
-        raw_data["raw_data"].append(raw)
+    raw = raw_buf if raw_buf is not None else np.zeros((n_ch, 0))
+    filt = filt_bufs if filt_bufs is not None else np.zeros((n_ch, 0))
 
-    # Stack to arrays
-    filtered_data["labels"]      = np.array(filtered_data["labels"])
-    filtered_data["class_types"] = np.array(filtered_data["class_types"])
-    for k in BANDS.keys():
-        filtered_data[k] = np.stack(filtered_data[k], axis=0)   # (n_trials, 8, N)
-
-    raw_data["labels"]      = np.array(raw_data["labels"])
-    raw_data["class_types"] = np.array(raw_data["class_types"])
-    raw_data["raw_data"]    = np.stack(raw_data["raw_data"], axis=0)  # (n_trials, 8, N)
-    # Save
-    filename1 = os.path.join(output_dir, "four_class_clench_trials_from_pause.npz")
     np.savez(
-        filename1,
-        **filtered_data,
+        path,
+        raw_eeg=raw,
+        filtered_eeg=filt,
         sr_decl=np.int32(sr_decl),
-        sr_ts=np.float32(sr_decl),
-        window_sec=float(window_sec),
-        samples_per_trial=np.int32(samples_per_trial)
+        chan_names=np.array(chan_names),
+        clench_time_s=session["clench_time_s"],
+        clench_command=session["clench_command"],
+        clench_number=session["clench_number"],
     )
-    print(f"✅ Saved filtered EEG data to: {filename1}")
-
-    filename2 = os.path.join(output_dir, "raw_four_class_clench_trials_from_pause.npz")
-    np.savez(filename2, **raw_data)
-    print(f"✅ Saved raw EEG data to: {filename2}")
-
-    return filename1, filename2
-
+    print(f"✅ Saved {session['commands_done']} commands, {len(session['clench_time_s'])} clenches to: {path}")
+    return path
+# ----- -----
 
 def main():
     setup_board()
@@ -366,12 +353,11 @@ def main():
         print(f"Declared SR = {sr_decl} Hz | samples_per_trial = {samples_per_trial}")
         print(f"Live step size (per filter update) = {STEP_SAMPLES} samples")
 
-        quotas = build_quotas()
-        trials_meta, trials_band = collect_trials(quotas)
+        session = collect_session()
     finally:
         close_board()
 
-    save_data(trials_meta, trials_band)
+    save_session(session)
 
 
 if __name__ == "__main__":
