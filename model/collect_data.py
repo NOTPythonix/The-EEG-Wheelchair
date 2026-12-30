@@ -24,7 +24,7 @@ PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 output_dir = os.path.join(PROJECT_ROOT, "data")
 
 # Channel Order (board order must match)
-chan_names  = ["CP3", "Fp2", "Fp1", "Cz", "FC4", "FC3", "C3", "C4"]
+chan_names  = ["CP3", "Fp2", "Fp1", "Cz", "FC6", "FC5", "C3", "C4"]
 
 # ====== LABELS ======
 labels = ['left', 'right', 'tongue', 'feet']
@@ -283,8 +283,8 @@ def collect_trials(trials_per_class_map):
         print("3…"); run_for_seconds(1.0)
         print("2…"); run_for_seconds(1.0)
 
-        # Mark the CLENCH moment by current processed index (end_idx)
-        print(f"1 ✊ CLENCH (taking last {window_sec} s from live filtered stream)…"); run_for_seconds(window_sec)
+        # Mark the task moment by current processed index (end_idx)
+        print(f"1 → {lbl.upper()} (taking last {window_sec} s from live filtered stream)…"); run_for_seconds(window_sec)
         # Make sure we have at least samples_per_trial in the buffers
         pump_until(at_least_samples_more=max(0, samples_per_trial - total_samples), max_wait_s=2.0)
         end_idx = total_samples  # sample index at the instant of prompt
