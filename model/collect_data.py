@@ -6,6 +6,7 @@ import numpy as np
 from collections import defaultdict
 from brainflow.board_shim import BoardShim, BrainFlowInputParams
 from scipy.signal import butter, sosfilt, sosfilt_zi
+from timestamps_to_command import Command
 
 # ====== USER CONFIG ======
 board_id        = 66
@@ -217,11 +218,11 @@ def close_board():
 
 # ----- Code from Freebuff (DeepSeek V4.1 Flash 1214) -----
 COMMANDS = {
-    ". . . . .":     "toggle",
-    ". . . .   .":   "forward",
-    ". . .   . .":   "left",
-    ". .   . . .":   "right",
-    ".   . . . .":   "backward",
+    ". . . . .":     Command.toggle,
+    ". . . .   .":   Command.forward,
+    ". . .   . .":   Command.left,
+    ". .   . . .":   Command.right,
+    ".   . . . .":   Command.backward,
 }
 COMMAND_LENGTH   = 5
 BREAK_EVERY      = 7
@@ -261,8 +262,6 @@ def _wait_space(t0):
 def collect_session():
     global MAX_KEEP
     minutes = _ask_int("Run minutes", 5)
-    if minutes < 1:
-        minutes = 1
     run_seconds = minutes * 60.0
     MAX_KEEP = int(round(sr_decl * (run_seconds + 30.0)))
 
@@ -278,7 +277,6 @@ def collect_session():
 
     clench_time_s = []
     clench_command = []
-    clench_number = []
     cmd_count = 0
 
     while True:
@@ -286,15 +284,14 @@ def collect_session():
             break
 
         pattern, name = random.choice(list(COMMANDS.items()))
-        print(f"\n➡️  {name.upper()}   {pattern}")
+        print(f"\n➡️  {name.name.upper()}   {pattern}")
 
         taps = 0
         while taps < COMMAND_LENGTH:
             t_tap = _wait_space(t0)
             taps += 1
             clench_time_s.append(t_tap)
-            clench_command.append(name)
-            clench_number.append(taps)
+            clench_command.append(name.value)
             print(f"   {taps}/{COMMAND_LENGTH} clench  t={t_tap:.2f} s")
 
         cmd_count += 1
@@ -317,7 +314,6 @@ def collect_session():
     return {
         "clench_time_s":  np.array(clench_time_s, dtype=np.float64),
         "clench_command": np.array(clench_command),
-        "clench_number":  np.array(clench_number, dtype=np.int32),
         "commands_done":  cmd_count,
     }
 
@@ -339,7 +335,6 @@ def save_session(session):
         chan_names=np.array(chan_names),
         clench_time_s=session["clench_time_s"],
         clench_command=session["clench_command"],
-        clench_number=session["clench_number"],
     )
     print(f"✅ Saved {session['commands_done']} commands, {len(session['clench_time_s'])} clenches to: {path}")
     return path
